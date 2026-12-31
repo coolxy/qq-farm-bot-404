@@ -6,6 +6,38 @@ const { types } = require('../../utils/proto');
 const { runExclusiveAutomationTask } = require('../automation-lock');
 const { getAmbientSendContext, runWithSendContext } = require('../ranch/context');
 const { log, logWarn } = require('../../utils/utils');
+const { mapOfflineSettlement } = require('./model');
+
+const lastOfflineSettlementByAccount = new Map<string, any>();
+
+function currentAccountCacheKey(): string {
+    const gid = String(network.getUserState?.()?.gid || '').trim();
+    const envId = String(process.env.FARM_ACCOUNT_ID || '').trim();
+    if (gid && gid !== '0' && envId) return `${envId}:${gid}`;
+    if (gid && gid !== '0') return `gid:${gid}`;
+    if (envId) return `account:${envId}`;
+    return 'default';
+}
+
+function recordOfflineSettlement(raw: any, settledAtMs = Date.now()): any {
+    const mapped = mapOfflineSettlement(raw);
+    if (!mapped) return null;
+    const entry = { ...mapped, settledAtMs };
+    lastOfflineSettlementByAccount.set(currentAccountCacheKey(), entry);
+    return entry;
+}
+
+function getLastOfflineSettlement(): any {
+    return lastOfflineSettlementByAccount.get(currentAccountCacheKey()) || null;
+}
+
+function resetOfflineSettlementCache(key?: string): void {
+    if (key) {
+        lastOfflineSettlementByAccount.delete(key);
+        return;
+    }
+    lastOfflineSettlementByAccount.clear();
+}
 
 function error(code: string, message: string): Error {
     return Object.assign(new Error(message), { code });
@@ -453,7 +485,12 @@ const ROUTES: Record<string, [string, string, string, string]> = {
     activityOperate: ['activitypb.ActivityService', 'Operate', 'RestaurantActivityOperateRequest', 'ActivityOperateReply'],
 };
 
-async function rpc(route: string, input: any = {}, writing = false): Promise<any> {
+async function rpc(
+    route: string,
+    input: any = {},
+    writing = false,
+    options?: { expectedErrorCodes?: readonly number[] },
+): Promise<any> {
     const round = currentRound();
     const cleanup = route === 'leaveFriend';
     const count = writing && !cleanup && route !== 'enterFriend';
@@ -470,6 +507,7 @@ async function rpc(route: string, input: any = {}, writing = false): Promise<any
     let reply;
     try {
         reply = await network.sendMsgAsync(`gamepb.${service}`, method, body, {
+            ...(options?.expectedErrorCodes?.length ? { expectedErrorCodes: options.expectedErrorCodes } : {}),
             beforeSend: () => cleanup ? null : (round && guard(count)) || context?.check(`gamepb.${service}`, method) || null,
             onSent: () => {
                 sent = true;
@@ -487,7 +525,11 @@ async function rpc(route: string, input: any = {}, writing = false): Promise<any
         throw cause;
     }
     try {
-        return replyType.decode(reply.body);
+        const decoded = replyType.decode(reply.body);
+        if (route === 'get') {
+            recordOfflineSettlement(decoded?.restaurant?.offline_settlement);
+        }
+        return decoded;
     } catch (decodeErr: any) {
         if (route === 'activityList') {
             return decodeRestaurantActivityListFallback(reply.body, replyType);
@@ -578,4 +620,4 @@ async function inScene<T>(run: (scene: any) => Promise<T>, query?: { deadline: n
     }
 }
 
-module.exports = { rpc, inScene, isUnlocked, error, ROUTES };
+module.exports = { rpc, inScene, isUnlocked, error, ROUTES, recordOfflineSettlement, getLastOfflineSettlement, resetOfflineSettlementCache };
