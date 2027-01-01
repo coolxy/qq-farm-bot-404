@@ -489,21 +489,62 @@ function formatSettlementClock(ms: number): string {
 }
 const employeeOverviewStats = computed(() => {
   const list = state.value?.employees || []
-  const hired = list.length
+  const active = list.filter((emp: any) => !emp?.expired).length
   const expired = list.filter((emp: any) => emp?.expired).length
   const rawCapacity = Number(state.value?.employ?.capacity || 0)
   const capacity = Number.isFinite(rawCapacity) && rawCapacity > 0 ? rawCapacity : 0
-  const expiredSuffix = expired > 0 ? `（含已到期 ${expired} 人）` : ''
+  const expiredSuffix = expired > 0 ? `（另有已到期 ${expired} 人待结算）` : ''
   return {
-    hired,
+    hired: active,
+    active,
     expired,
     capacity,
-    value: capacity > 0 ? `${hired} / ${capacity} 人` : `${hired} / — 人`,
-    sub: '已雇佣 / 当前等级可雇佣',
+    value: capacity > 0 ? `${active} / ${capacity} 人` : `${active} / — 人`,
+    sub: expired > 0 ? `在岗 / 可雇佣（另有 ${expired} 人已到期）` : '在岗 / 当前等级可雇佣',
     title: capacity > 0
-      ? `已雇佣 ${hired} 人 / 当前等级可雇佣 ${capacity} 人${expiredSuffix}`
-      : `已雇佣 ${hired} 人 / 当前等级可雇佣上限待同步${expiredSuffix}`,
+      ? `当前在岗 ${active} 人 / 当前等级可雇佣 ${capacity} 人${expiredSuffix}`
+      : `当前在岗 ${active} 人 / 当前等级可雇佣上限待同步${expiredSuffix}`,
   }
+})
+const isStaffCapacityFull = computed(() => {
+  const { active, capacity } = employeeOverviewStats.value
+  const quotas = Array.isArray(state.value?.employ?.slots) ? state.value.employ.slots : []
+  const totalQuotaCount = quotas.reduce((sum: number, q: any) => sum + Math.max(0, Number(q?.count) || 0), 0)
+  return capacity > 0 && Math.max(active, totalQuotaCount) >= capacity
+})
+function roleQuotaStatus(role: number) {
+  const r = Number(role || 0)
+  const slots = Array.isArray(state.value?.employ?.slots) ? state.value.employ.slots : []
+  const row = slots.find((q: any) => Number(q?.role ?? q?.job) === r)
+  const max = Number(row?.max ?? row?.field3 ?? 0)
+  const activeInRole = (state.value?.employees || []).filter((emp: any) => !emp?.expired && Number(emp?.role ?? emp?.job) === r).length
+  const slotCount = Number(row?.count ?? 0)
+  const count = Math.max(activeInRole, Number.isFinite(slotCount) && slotCount >= 0 ? slotCount : 0)
+  const full = Number.isFinite(max) && max > 0 && count >= max
+  return { count, max, full }
+}
+function hireBlockReason(role?: number): string {
+  if (isStaffCapacityFull.value) {
+    const { active, capacity } = employeeOverviewStats.value
+    return `员工已满（${active}/${capacity}），请先解雇或等待到期后再招聘`
+  }
+  if (role) {
+    const quota = roleQuotaStatus(role)
+    if (quota.full) {
+      const label = STAFF_ROLE_OPTIONS.find(opt => Number(opt.value) === Number(role))?.label || `岗位 ${role}`
+      return `${label}岗位名额已满（${quota.count}/${quota.max}）`
+    }
+  }
+  return ''
+}
+const recipesReady = computed(() => {
+  if (state.value?.recipesLoaded === true)
+    return true
+  if (state.value?.recipesLoaded === false)
+    return false
+  return (Array.isArray(state.value?.recipes) && state.value.recipes.length > 0)
+    || state.value?.view === 'overview'
+    || state.value?.view === 'recipes'
 })
 const overviewStats = computed<Array<{ key: string, label: string, value: string, sub?: string, title?: string, icon: string, tone: string }>>(() => [
   { key: 'slots', label: '在售菜品', value: `${(state.value?.slots || []).filter((slot: any) => slot.active && slot.dishId > 0).length} 道`, icon: 'i-carbon-restaurant', tone: 'amber' },
@@ -511,9 +552,13 @@ const overviewStats = computed<Array<{ key: string, label: string, value: string
   {
     key: 'recipes',
     label: '已掌握菜谱',
-    value: `${recipeMasteryStats.value.mastered} / ${recipeMasteryStats.value.learnable} 道`,
+    value: recipesReady.value
+      ? `${recipeMasteryStats.value.mastered} / ${recipeMasteryStats.value.learnable} 道`
+      : `— / ${recipeMasteryStats.value.learnable} 道`,
     sub: '已学会 / 当前等级可学习',
-    title: `已学会 ${recipeMasteryStats.value.mastered} 道 / 当前等级可学习 ${recipeMasteryStats.value.learnable} 道（主菜 ${recipeMasteryStats.value.mainMastered}/${recipeMasteryStats.value.mainLearnable}，配餐 ${recipeMasteryStats.value.sideMastered}/${recipeMasteryStats.value.sideLearnable}）`,
+    title: recipesReady.value
+      ? `已学会 ${recipeMasteryStats.value.mastered} 道 / 当前等级可学习 ${recipeMasteryStats.value.learnable} 道（主菜 ${recipeMasteryStats.value.mainMastered}/${recipeMasteryStats.value.mainLearnable}，配餐 ${recipeMasteryStats.value.sideMastered}/${recipeMasteryStats.value.sideLearnable}）`
+      : '已掌握菜谱数据同步中…',
     icon: 'i-carbon-book',
     tone: 'orange',
   },
@@ -743,6 +788,8 @@ const completedRecipes = computed(() => {
   })
 })
 
+/** 服务端正在研发的菜谱，与偷师横幅并列展示在菜谱页顶部。 */
+const researchingRecipes = computed(() => completedRecipes.value.filter((recipe: any) => recipe.status === 4))
 const masteredRecipes = computed(() => completedRecipes.value.filter((recipe: any) => recipe.mastered))
 const recipeMasteryStats = computed(() => {
   let mastered = 0
@@ -849,6 +896,12 @@ watch(currentAccountId, () => {
   expandedFriendGid.value = ''
   visitLoadingGid.value = ''
   visitDetails.value = {}
+  showAutoDecor.value = false
+  autoDecorLoading.value = false
+  autoDecorPlan.value = null
+  autoDecorError.value = ''
+  autoDecorForm.budgetInput = ''
+  autoDecorForm.targetLevel = ''
 })
 watch(restaurantLogs, (entries) => {
   overviewLogSync.onLogs(entries, Number(state.value?.fetchedAt || 0))
@@ -877,6 +930,10 @@ watch(state, (next) => {
 function handleModalKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape')
     return
+  if (showAutoDecor.value) {
+    showAutoDecor.value = false
+    return
+  }
   if (detailDish.value) {
     detailDish.value = null
     return
@@ -1435,6 +1492,10 @@ function toggleQuickHire(friend: any) {
   const key = String(friend?.gid ?? '')
   if (!key)
     return
+  if (quickHireFriendGid.value !== key && isStaffCapacityFull.value) {
+    toast.warning(hireBlockReason())
+    return
+  }
   quickHireFriendGid.value = quickHireFriendGid.value === key ? '' : key
 }
 
@@ -1444,6 +1505,11 @@ async function hireFriendFromList(friend: any, option: any) {
   if (!gidKey || !info?.canHire || !option?.optionId)
     return
   const role = Number(friendHireRoles[gidKey] || defaultFriendHireRole(info))
+  const blocked = hireBlockReason(role)
+  if (blocked) {
+    toast.warning(blocked)
+    return
+  }
   await act('hire', {
     staffCfgId: Number(friend.gid) || 0,
     optionId: Number(option.optionId),
@@ -1515,6 +1581,11 @@ function replaceRecipe(recipe: any) {
 }
 function hire(candidate: any, option: any) {
   const role = Number(hireRoles[candidateRoleKey(candidate)] || defaultCandidateRole(candidate))
+  const blocked = hireBlockReason(role)
+  if (blocked) {
+    toast.warning(blocked)
+    return
+  }
   const targetId = candidate.person?.uid && candidate.person.uid !== '0' ? String(candidate.person.uid) : ''
   void act('hire', { staffCfgId: candidate.staffCfgId, optionId: option.optionId, role, source: candidate.type || 1, targetId })
 }
@@ -1754,11 +1825,182 @@ function onBuildItemIconError(item: any) {
 function lockText(item: any): string {
   const need: string[] = []
   if (Number(item.unlockRestaurantLevel || 0) > Number(state.value?.info?.level || 0))
-    need.push(`餐厅 Lv.${item.unlockRestaurantLevel}`)
+    need.push(`餐厅${item.unlockRestaurantLevel}级解锁`)
   if (Number(item.unlockDecorLevel || 0) > Number(state.value?.decor?.level || 0))
-    need.push(`装修 Lv.${item.unlockDecorLevel}`)
+    need.push(`装修${item.unlockDecorLevel}级解锁`)
   return need.join(' · ') || '已解锁'
 }
+function canChooseBuildItem(item: any): boolean {
+  if (isBuildLocked(item))
+    return false
+  if (item.isSkin)
+    return true
+  return Number(item.remaining || 0) > 0 || Number(item.ownedCount || 0) > 0 || Number(item.price || 0) > 0
+}
+function buildItemStatus(item: any): string {
+  if (isBuildLocked(item))
+    return lockText(item)
+  if (item.isSkin) {
+    if (Number(item.owned || 0) > 0)
+      return '已拥有'
+    return Number(item.price || 0) > 0 ? `${fmt(item.price)} 美食金币` : '剩余:0'
+  }
+  const remaining = Number(item.remaining || 0)
+  if (remaining > 0 || Number(item.ownedCount || 0) > 0 || Number(item.price || 0) <= 0)
+    return `剩余:${fmt(remaining)}`
+  return `${fmt(item.price)} 美食金币`
+}
+const decorRoomRef = ref<InstanceType<typeof RestaurantDecorRoom> | null>(null)
+const showAutoDecor = ref(false)
+const autoDecorLoading = ref(false)
+const autoDecorError = ref('')
+const autoDecorPlan = ref<any>(null)
+const autoDecorForm = reactive({
+  strategy: 'minCostThreshold' as 'minCostThreshold' | 'onlyOwned',
+  budgetInput: '',
+  allowDiamond: false,
+  targetLevel: '',
+})
+
+const currentGoldBalance = computed<number | null>(() => {
+  const tile = assetTiles.value.find((item: any) => Number(item.id) === 1034)
+  const raw = Number(tile?.count)
+  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : null
+})
+
+const autoDecorTargetOptions = computed(() => {
+  const currentLevel = Number(state.value?.decor?.level || 0)
+  const levels = Array.isArray(state.value?.decorLevels) ? state.value.decorLevels : []
+  return levels
+    .filter((item: any) => Number(item?.level || 0) > currentLevel)
+    .sort((a: any, b: any) => Number(a.level) - Number(b.level))
+})
+
+function clampAutoDecorBudgetInput(normalizeInteger = false) {
+  const raw = String(autoDecorForm.budgetInput ?? '').trim()
+  if (raw === '') {
+    autoDecorForm.budgetInput = ''
+    return
+  }
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed)) {
+    if (normalizeInteger)
+      autoDecorForm.budgetInput = currentGoldBalance.value !== null ? String(currentGoldBalance.value) : ''
+    return
+  }
+  let clamped = normalizeInteger ? Math.floor(parsed) : parsed
+  if (clamped < 0)
+    clamped = 0
+  if (currentGoldBalance.value !== null && clamped > currentGoldBalance.value)
+    clamped = currentGoldBalance.value
+  if (clamped !== parsed || typeof autoDecorForm.budgetInput !== 'string')
+    autoDecorForm.budgetInput = String(Math.floor(clamped))
+}
+
+watch(currentGoldBalance, (nextBalance) => {
+  if (!showAutoDecor.value)
+    return
+  if (String(autoDecorForm.budgetInput ?? '').trim() === '' && nextBalance !== null)
+    autoDecorForm.budgetInput = String(nextBalance)
+  else
+    clampAutoDecorBudgetInput(true)
+})
+
+function openAutoDecorModal() {
+  autoDecorError.value = ''
+  const raw = String(autoDecorForm.budgetInput ?? '').trim()
+  if (raw === '' && currentGoldBalance.value !== null)
+    autoDecorForm.budgetInput = String(currentGoldBalance.value)
+  else
+    clampAutoDecorBudgetInput(true)
+  showAutoDecor.value = true
+}
+
+async function runAutoDecorPlan() {
+  if (busy.value || autoDecorLoading.value)
+    return
+  const version = accountGeneration
+  autoDecorError.value = ''
+  autoDecorLoading.value = true
+  try {
+    const onlyOwned = autoDecorForm.strategy === 'onlyOwned'
+    const payload: Record<string, unknown> = {
+      onlyOwned,
+      allowDiamond: autoDecorForm.allowDiamond,
+    }
+    if (!onlyOwned) {
+      clampAutoDecorBudgetInput(true)
+      const budgetText = String(autoDecorForm.budgetInput ?? '').trim()
+      if (budgetText !== '') {
+        const parsedBudget = Number(budgetText)
+        if (!Number.isFinite(parsedBudget) || parsedBudget < 0) {
+          autoDecorError.value = '预算请输入非负整数'
+          return
+        }
+        const maxGold = currentGoldBalance.value
+        const finalBudget = maxGold !== null ? Math.min(Math.floor(parsedBudget), maxGold) : Math.floor(parsedBudget)
+        autoDecorForm.budgetInput = String(finalBudget)
+        payload.budget = finalBudget
+      }
+    }
+    const targetText = String(autoDecorForm.targetLevel ?? '').trim()
+    if (targetText !== '') {
+      const parsedTarget = Number(targetText)
+      if (Number.isFinite(parsedTarget) && parsedTarget > 0)
+        payload.targetLevel = Math.floor(parsedTarget)
+    }
+    const result = await act('planAutoDecor', payload)
+    if (version !== accountGeneration)
+      return
+    if (result?.autoDecorPlan)
+      autoDecorPlan.value = result.autoDecorPlan
+    else if (restaurant.error)
+      autoDecorError.value = restaurant.error
+  }
+  finally {
+    if (version === accountGeneration)
+      autoDecorLoading.value = false
+  }
+}
+
+function importAutoDecorToEditor() {
+  const plan = autoDecorPlan.value
+  if (!plan || !Array.isArray(plan.draftPlacements))
+    return
+  decorRoomRef.value?.applyDraftPlacements(plan.draftPlacements, { keepPreview: true })
+  showAutoDecor.value = false
+  toast.success('已导入到装修编辑器草稿，可自由微调后点击保存布局')
+}
+
+async function applyAutoDecorDirectly() {
+  const plan = autoDecorPlan.value
+  if (!plan?.layoutChange || busy.value)
+    return
+  const serverCosts = Array.isArray(plan.serverPreview?.costs) ? plan.serverPreview.costs : []
+  const expectedCosts = serverCosts.map((c: any) => ({
+    itemId: Number(c?.itemId || 0),
+    amount: Math.abs(Number(c?.amount || 0)),
+  }))
+  const diamondCost = expectedCosts.reduce((sum: number, c: any) => (
+    Number(c.itemId) === 1004 ? sum + c.amount : sum
+  ), 0)
+  const payload: Record<string, unknown> = {
+    ...plan.layoutChange,
+    expectedCosts,
+  }
+  if (diamondCost > 0) {
+    if (typeof window !== 'undefined' && !window.confirm(`本次一键装修将消耗钻石 ×${diamondCost}，确认立即保存并购买吗？`))
+      return
+    payload.allowDiamond = true
+  }
+  const result = await act('saveLayout', payload)
+  if (result) {
+    showAutoDecor.value = false
+    autoDecorPlan.value = null
+    await reload()
+  }
+}
+
 async function previewDecor(payload: any) {
   await act('previewLayout', payload)
 }
@@ -1826,6 +2068,17 @@ function researchRemaining(recipe: any): number {
   if (end > 0)
     return Math.max(0, Math.ceil((end - nowMs.value) / 1000))
   return Math.max(0, Number(recipe.researchRemainingSec || 0))
+}
+/** 研发总时长由服务端下发，缺失时不伪造分母。 */
+function researchProgress(recipe: any): number {
+  const total = Number(recipe.researchDurationMs || 0) / 1000
+  if (!total)
+    return 0
+  return Math.min(100, Math.max(0, Math.round((total - researchRemaining(recipe)) / total * 100)))
+}
+function researchStatusText(recipe: any): string {
+  const remaining = researchRemaining(recipe)
+  return remaining > 0 ? `剩余 ${fmtRemaining(remaining)}` : '等待同步完成'
 }
 function itemIcon(id: unknown): string {
   return ITEM_ICONS[String(Number(id || 0))] || ''
@@ -2150,6 +2403,68 @@ function markImageFailed(key: string) {
                 </div>
               </section>
 
+              <!-- 研发横幅：概览页与偷师横幅并列展示服务端进行中的菜谱研发 -->
+              <section v-if="researchingRecipes.length" class="rest-card study-banner">
+                <div
+                  v-for="recipe in researchingRecipes"
+                  :key="recipe.recipeId"
+                  class="study-banner__item"
+                >
+                  <div class="study-banner__main">
+                    <div class="study-banner__thumb">
+                      <img
+                        v-if="recipe.icon && !failedImages[`research-${recipe.recipeId}`]"
+                        class="study-banner__img"
+                        :src="recipe.icon"
+                        :alt="recipe.name"
+                        @error="markImageFailed(`research-${recipe.recipeId}`)"
+                      >
+                      <span v-else class="i-carbon-restaurant study-banner__fallback" aria-hidden="true" />
+                    </div>
+                    <div class="study-banner__info">
+                      <div class="study-banner__top">
+                        <span class="study-banner__badge">
+                          <span class="i-carbon-time" aria-hidden="true" />
+                          <span>研发中</span>
+                        </span>
+                        <span class="study-banner__status" :title="researchStatusText(recipe)">
+                          <span class="i-carbon-time study-banner__status-icon" aria-hidden="true" />
+                          <span class="study-banner__status-text">{{ researchStatusText(recipe) }}</span>
+                        </span>
+                      </div>
+                      <div class="study-banner__target">
+                        <strong class="study-banner__dish" :title="recipe.name">{{ recipe.name }}</strong>
+                        <span class="study-banner__host" :title="`Lv.${recipe.level || 1} · ${recipe.cuisineName}`">
+                          <span class="i-carbon-restaurant study-banner__host-icon" aria-hidden="true" />
+                          <span class="study-banner__host-name">Lv.{{ recipe.level || 1 }} · {{ recipe.cuisineName }}</span>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="study-banner__foot">
+                    <div class="study-banner__progress">
+                      <div class="study-banner__progress-meta">
+                        <span class="study-banner__mastery">研发进度</span>
+                        <span class="study-banner__pct">{{ researchProgress(recipe) }}%</span>
+                      </div>
+                      <div class="study-banner__track" role="progressbar" aria-label="研发进度" :aria-valuenow="researchProgress(recipe)" aria-valuemin="0" aria-valuemax="100">
+                        <div class="study-banner__fill" :style="{ width: `${researchProgress(recipe)}%` }" />
+                      </div>
+                    </div>
+                    <div class="study-banner__actions">
+                      <BaseButton
+                        variant="ghost"
+                        size="sm"
+                        class="!h-7 !px-2 text-xs study-banner__detail-btn"
+                        @click="detailDish = recipe"
+                      >
+                        查看
+                      </BaseButton>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
               <!-- 右侧上层卡片 -->
               <section class="rest-card ov-todo-card">
                 <div class="rest-card__head">
@@ -2396,17 +2711,13 @@ function markImageFailed(key: string) {
           <section class="rest-card build-card">
             <div class="rest-card__head">
               <h3 class="rest-card__title">装修 <small>装修等级 {{ state.decor.level }} · 餐厅 Lv.{{ state.info.level }}</small></h3>
-              <div class="kind-switch" role="tablist" aria-label="装修栏目">
-                <button type="button" class="kind-btn" :class="{ 'kind-btn--active': decorTab === 'build' }" @click="decorTab = 'build'">
-                  建造 <small>{{ (state.build?.items || []).filter((i: any) => !i.isSkin).length }}</small>
-                </button>
-                <button type="button" class="kind-btn" :class="{ 'kind-btn--active': decorTab === 'skin' }" @click="decorTab = 'skin'">
-                  换肤 <small>{{ (state.build?.items || []).filter((i: any) => i.isSkin).length }}</small>
-                </button>
+              <div class="rest-actions">
+                <BaseButton size="sm" variant="primary" :disabled="busy" @click="openAutoDecorModal">一键生成最高等级方案</BaseButton>
               </div>
             </div>
             <div v-if="state.buildError" class="rest-inline-error">家具目录读取失败：{{ state.buildError }}</div>
             <RestaurantDecorRoom
+              ref="decorRoomRef"
               :placements="state.layout?.placements || []"
               :owned="state.build?.owned || []"
               :covers="state.layout?.covers || []"
@@ -2421,7 +2732,15 @@ function markImageFailed(key: string) {
               @clear-pending="selectedFurniture = null"
               @clear-preview="restaurant.clearLayoutPreview()"
             />
-            <div class="filter-bar">
+            <div class="kind-switch decor-mode-switch" role="tablist" aria-label="装修栏目">
+              <button type="button" class="kind-btn" :class="{ 'kind-btn--active': decorTab === 'build' }" @click="decorTab = 'build'">
+                建造 <small>{{ (state.build?.items || []).filter((i: any) => !i.isSkin).length }}</small>
+              </button>
+              <button type="button" class="kind-btn" :class="{ 'kind-btn--active': decorTab === 'skin' }" @click="decorTab = 'skin'">
+                换肤 <small>{{ (state.build?.items || []).filter((i: any) => i.isSkin).length }}</small>
+              </button>
+            </div>
+            <div class="filter-bar decor-filter-bar">
               <button
                 v-for="opt in decorFilterOptions"
                 :key="opt.key"
@@ -2437,23 +2756,26 @@ function markImageFailed(key: string) {
             <div v-if="!buildItems.length" class="rest-empty">{{ decorTab === 'skin' ? '该分类暂无皮肤' : '该分类暂无家具' }}</div>
             <div v-else class="build-grid">
               <div v-for="item in buildItems" :key="`${item.cfgId}:${item.furnitureCfgId}`" class="build-item" :class="{ 'build-item--selected': selectedFurniture?.furnitureCfgId === item.furnitureCfgId && selectedFurniture?.cfgId === item.cfgId, 'build-item--locked': isBuildLocked(item) }">
-                <div class="build-item__icon">
-                  <img v-if="item.hasIcon && buildItemIconSrc(item)" :src="buildItemIconSrc(item)" :alt="item.name || item.furnitureType" loading="lazy" @error="onBuildItemIconError(item)">
-                  <span v-else>🪑</span>
-                  <span v-if="item.iconFallback && item.skinTheme" class="build-item__theme">{{ item.skinTheme }}</span>
-                </div>
-                <div class="build-item__body">
-                  <b>{{ item.name || item.furnitureType }} <small v-if="!item.name">#{{ item.furnitureCfgId }}</small></b>
-                  <div class="rest-muted-text">
-                    {{ item.category }} · {{ item.isSkin && item.owned > 0 ? '已拥有' : `${fmt(item.price)} 美食金币` }}
+                <div class="build-item__main">
+                  <div class="build-item__icon">
+                    <img v-if="item.hasIcon && buildItemIconSrc(item)" :src="buildItemIconSrc(item)" :alt="item.name || item.furnitureType" loading="lazy" @error="onBuildItemIconError(item)">
+                    <span v-else>🪑</span>
+                    <span v-if="item.iconFallback && item.skinTheme" class="build-item__theme">{{ item.skinTheme }}</span>
                   </div>
-                  <div class="rest-muted-text">
-                    <template v-if="item.isSkin">{{ item.furnitureType }}皮肤 · {{ item.owned > 0 ? '可直接使用' : (isBuildLocked(item) ? lockText(item) : '可购买换肤') }}</template>
-                    <template v-else>拥有 {{ item.owned }} / 上限 {{ item.limit }} · {{ item.furnitureType }} · {{ isBuildLocked(item) ? lockText(item) : '已解锁' }}</template>
+                  <div class="build-item__body">
+                    <div class="build-item__head">
+                      <b>{{ item.name || item.furnitureType }} <small v-if="!item.name">#{{ item.furnitureCfgId }}</small></b>
+                      <span class="build-item__score" :title="`装修评分 ${fmt(item.score)}`">★ {{ fmt(item.score) }}</span>
+                    </div>
+                    <div class="rest-muted-text build-item__meta">
+                      <template v-if="item.isSkin">{{ item.furnitureType }}皮肤 · {{ item.category }}</template>
+                      <template v-else>{{ item.category }} · {{ item.furnitureType }}</template>
+                    </div>
+                    <div class="build-item__status" :class="{ 'build-item__status--locked': isBuildLocked(item) }">{{ buildItemStatus(item) }}</div>
                   </div>
                 </div>
-                <BaseButton variant="secondary" size="sm" class="!h-7 !px-2 text-xs" :disabled="isBuildLocked(item)" @click="chooseFurniture(item)">
-                  {{ isBuildLocked(item) ? lockText(item) : (item.isSkin ? '换肤' : '摆放') }}
+                <BaseButton variant="secondary" size="sm" class="build-item__action" :disabled="!canChooseBuildItem(item)" @click="chooseFurniture(item)">
+                  {{ item.isSkin ? '换肤' : '摆放' }}
                 </BaseButton>
               </div>
             </div>
@@ -2725,6 +3047,68 @@ function markImageFailed(key: string) {
                     size="sm"
                     class="!h-7 !px-2 text-xs study-banner__detail-btn"
                     @click="detailDish = d.dish"
+                  >
+                    查看
+                  </BaseButton>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 研发横幅：与偷师横幅并列展示服务端进行中的菜谱研发 -->
+          <section v-if="researchingRecipes.length" class="rest-card study-banner">
+            <div
+              v-for="recipe in researchingRecipes"
+              :key="recipe.recipeId"
+              class="study-banner__item"
+            >
+              <div class="study-banner__main">
+                <div class="study-banner__thumb">
+                  <img
+                    v-if="recipe.icon && !failedImages[`research-${recipe.recipeId}`]"
+                    class="study-banner__img"
+                    :src="recipe.icon"
+                    :alt="recipe.name"
+                    @error="markImageFailed(`research-${recipe.recipeId}`)"
+                  >
+                  <span v-else class="i-carbon-restaurant study-banner__fallback" aria-hidden="true" />
+                </div>
+                <div class="study-banner__info">
+                  <div class="study-banner__top">
+                    <span class="study-banner__badge">
+                      <span class="i-carbon-time" aria-hidden="true" />
+                      <span>研发中</span>
+                    </span>
+                    <span class="study-banner__status" :title="researchStatusText(recipe)">
+                      <span class="i-carbon-time study-banner__status-icon" aria-hidden="true" />
+                      <span class="study-banner__status-text">{{ researchStatusText(recipe) }}</span>
+                    </span>
+                  </div>
+                  <div class="study-banner__target">
+                    <strong class="study-banner__dish" :title="recipe.name">{{ recipe.name }}</strong>
+                    <span class="study-banner__host" :title="`Lv.${recipe.level || 1} · ${recipe.cuisineName}`">
+                      <span class="i-carbon-restaurant study-banner__host-icon" aria-hidden="true" />
+                      <span class="study-banner__host-name">Lv.{{ recipe.level || 1 }} · {{ recipe.cuisineName }}</span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div class="study-banner__foot">
+                <div class="study-banner__progress">
+                  <div class="study-banner__progress-meta">
+                    <span class="study-banner__mastery">研发进度</span>
+                    <span class="study-banner__pct">{{ researchProgress(recipe) }}%</span>
+                  </div>
+                  <div class="study-banner__track" role="progressbar" aria-label="研发进度" :aria-valuenow="researchProgress(recipe)" aria-valuemin="0" aria-valuemax="100">
+                    <div class="study-banner__fill" :style="{ width: `${researchProgress(recipe)}%` }" />
+                  </div>
+                </div>
+                <div class="study-banner__actions">
+                  <BaseButton
+                    variant="ghost"
+                    size="sm"
+                    class="!h-7 !px-2 text-xs study-banner__detail-btn"
+                    @click="detailDish = recipe"
                   >
                     查看
                   </BaseButton>
@@ -3023,7 +3407,7 @@ function markImageFailed(key: string) {
           <section class="rest-grid">
             <div class="rest-card rest-card--staff">
               <div class="rest-card__head">
-                <h3 class="rest-card__title">店铺员工 <small>{{ state.employees.length }}/{{ state.employ.capacity || '—' }}</small></h3>
+                <h3 class="rest-card__title">店铺员工 <small>{{ employeeOverviewStats.active }}/{{ employeeOverviewStats.capacity || '—' }}<template v-if="employeeOverviewStats.expired > 0">（已到期 {{ employeeOverviewStats.expired }}）</template></small></h3>
                 <BaseButton variant="secondary" size="sm" :loading="busy" :disabled="!state.employees.length" @click="rebalanceStaffJobs">按配比调整岗位</BaseButton>
               </div>
               <div v-if="state.employ.slots?.length" class="rest-muted-text">岗位配额：{{ state.employ.slots.map((q: any) => `${q.roleName} ${q.count}/${q.max > 0 ? q.max : '不限'}`).join(' · ') }}</div>
@@ -3157,7 +3541,18 @@ function markImageFailed(key: string) {
                     :options="STAFF_ROLE_OPTIONS"
                     @update:model-value="hireRoles[candidateRoleKey(candidate)] = Number($event)"
                   />
-                  <BaseButton v-for="option in candidate.options" :key="option.optionId" size="sm" variant="secondary" :loading="busy" @click="hire(candidate, option)">{{ option.durationName }} · {{ fmt(option.wage) }} 金币</BaseButton>
+                  <BaseButton
+                    v-for="option in candidate.options"
+                    :key="option.optionId"
+                    size="sm"
+                    variant="secondary"
+                    :loading="busy"
+                    :disabled="busy || Boolean(hireBlockReason(hireRoles[candidateRoleKey(candidate)] ?? defaultCandidateRole(candidate)))"
+                    :title="hireBlockReason(hireRoles[candidateRoleKey(candidate)] ?? defaultCandidateRole(candidate)) || undefined"
+                    @click="hire(candidate, option)"
+                  >
+                    {{ option.durationName }} · {{ fmt(option.wage) }} 金币
+                  </BaseButton>
                 </div>
                 <span v-else class="rest-tag rest-tag--muted">{{ candidate.stateName }} · 暂不可雇佣</span>
               </div>
@@ -3352,6 +3747,8 @@ function markImageFailed(key: string) {
                       size="sm"
                       variant="secondary"
                       :loading="busy"
+                      :disabled="busy || Boolean(hireBlockReason(friendHireRoles[String(friend.gid)] ?? defaultFriendHireRole(friend.staffInfo)))"
+                      :title="hireBlockReason(friendHireRoles[String(friend.gid)] ?? defaultFriendHireRole(friend.staffInfo)) || undefined"
                       @click.stop="hireFriendFromList(friend, option)"
                     >
                       {{ option.durationName }} · {{ fmt(option.wage) }} 金币
@@ -3364,11 +3761,11 @@ function markImageFailed(key: string) {
                     v-if="!friend.hostType && friend.staffInfo?.canHire"
                     type="button"
                     class="inline-flex h-8 items-center gap-1 rounded-lg bg-sky-100 px-2.5 text-xs font-medium text-sky-800 transition hover:bg-sky-200 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-sky-900/35 dark:text-sky-300 dark:hover:bg-sky-900/55"
-                    :disabled="busy"
-                    title="选择岗位与时长，直接雇佣该好友"
+                    :disabled="busy || isStaffCapacityFull"
+                    :title="isStaffCapacityFull ? hireBlockReason() : '选择岗位与时长，直接雇佣该好友'"
                     @click.stop="toggleQuickHire(friend)"
                   >
-                    <span>{{ quickHireFriendGid === String(friend.gid) ? '收起招聘' : '招聘' }}</span>
+                    <span>{{ isStaffCapacityFull ? '已满员' : (quickHireFriendGid === String(friend.gid) ? '收起招聘' : '招聘') }}</span>
                   </button>
                   <button
                     type="button"
@@ -3603,6 +4000,144 @@ function markImageFailed(key: string) {
           </div>
         </div>
       </div>
+
+      <!-- 一键装修卡线升级方案弹层 -->
+      <Teleport to="body">
+        <div v-if="showAutoDecor" class="restaurant-page dish-modal auto-decor-modal" @click.self="showAutoDecor = false">
+          <div class="dish-modal__panel auto-decor-modal__panel">
+            <div class="dish-modal__head">
+            <h3>一键生成最高性价比装修方案</h3>
+            <button type="button" class="link-btn" @click="showAutoDecor = false">关闭</button>
+          </div>
+          <p class="rest-muted-text">优先复用已拥有家具与皮肤，在预算内计算能达到的最高装修等级，并用最少花费刚好跨过该等级门槛；生成阶段仅做官方只读预览，不扣费。</p>
+          <div class="auto-decor-form">
+            <div class="auto-decor-field">
+              <label>规划策略</label>
+              <div class="kind-switch">
+                <button
+                  type="button"
+                  class="kind-btn"
+                  :class="{ 'kind-btn--active': autoDecorForm.strategy === 'minCostThreshold' }"
+                  @click="autoDecorForm.strategy = 'minCostThreshold'"
+                >
+                  卡线升级（最少花费，推荐）
+                </button>
+                <button
+                  type="button"
+                  class="kind-btn"
+                  :class="{ 'kind-btn--active': autoDecorForm.strategy === 'onlyOwned' }"
+                  @click="autoDecorForm.strategy = 'onlyOwned'"
+                >
+                  纯已有物品（0花费）
+                </button>
+              </div>
+            </div>
+            <div class="auto-decor-row">
+              <div v-if="autoDecorForm.strategy === 'minCostThreshold'" class="auto-decor-field">
+                <label>餐厅金币预算<small v-if="currentGoldBalance !== null">（上限 {{ fmt(currentGoldBalance) }}）</small></label>
+                <input
+                  v-model="autoDecorForm.budgetInput"
+                  class="rename-input"
+                  type="number"
+                  min="0"
+                  :max="currentGoldBalance ?? undefined"
+                  step="100"
+                  placeholder="留空则按当前余额"
+                  @input="clampAutoDecorBudgetInput(false)"
+                  @change="clampAutoDecorBudgetInput(true)"
+                  @blur="clampAutoDecorBudgetInput(true)"
+                >
+              </div>
+              <div class="auto-decor-field">
+                <label>目标装修等级（可选）</label>
+                <select v-model="autoDecorForm.targetLevel" class="rename-input">
+                  <option value="">自动冲击预算内最高等级</option>
+                  <option v-for="lv in autoDecorTargetOptions" :key="lv.level" :value="String(lv.level)">
+                    Lv.{{ lv.level }}（需评分 {{ fmt(lv.requiredScore) }}）
+                  </option>
+                </select>
+              </div>
+            </div>
+            <label class="auto-decor-check">
+              <input v-model="autoDecorForm.allowDiamond" type="checkbox">
+              <span>允许消耗钻石（默认关闭，仅在勾选时才考虑钻石家具/皮肤）</span>
+            </label>
+          </div>
+          <div class="rest-actions">
+            <BaseButton size="sm" variant="primary" :loading="autoDecorLoading" :disabled="busy" @click="runAutoDecorPlan">
+              {{ autoDecorPlan ? '重新计算方案' : '计算最优方案' }}
+            </BaseButton>
+            <BaseButton size="sm" variant="secondary" @click="showAutoDecor = false">关闭</BaseButton>
+          </div>
+          <div v-if="autoDecorError" class="rest-inline-error">{{ autoDecorError }}</div>
+
+          <div v-if="autoDecorPlan" class="auto-decor-result">
+            <div class="auto-decor-summary">
+              <div class="auto-decor-stat">
+                <span>装修等级</span>
+                <b>
+                  Lv.{{ autoDecorPlan.serverPreview?.decorChange?.oldDecorLevel ?? autoDecorPlan.currentLevel }}
+                  →
+                  Lv.{{ autoDecorPlan.serverPreview?.decorChange?.newDecorLevel ?? autoDecorPlan.plannedLevel }}
+                </b>
+              </div>
+              <div class="auto-decor-stat">
+                <span>装修评分</span>
+                <b>
+                  {{ fmt(autoDecorPlan.serverPreview?.decorChange?.oldScore ?? autoDecorPlan.currentScore) }}
+                  →
+                  {{ fmt(autoDecorPlan.serverPreview?.decorChange?.newScore ?? autoDecorPlan.plannedScore) }}
+                </b>
+                <small v-if="autoDecorPlan.targetScore">目标门槛 {{ fmt(autoDecorPlan.targetScore) }}</small>
+              </div>
+              <div class="auto-decor-stat">
+                <span>权威预览消耗</span>
+                <b v-if="(autoDecorPlan.serverPreview?.costs || []).length">
+                  {{ autoDecorPlan.serverPreview.costs.map((c: any) => `${c.name} ×${fmt(c.amount)}`).join('、') }}
+                </b>
+                <b v-else>0 花费</b>
+                <small>复用已有 {{ autoDecorPlan.ownedReusedCount }} 件 · 变动 {{ autoDecorPlan.changedCount }} 处</small>
+              </div>
+            </div>
+
+            <div v-if="autoDecorPlan.purchasedItems?.length" class="auto-decor-list">
+              <div class="auto-decor-list__title">需新购项目（{{ autoDecorPlan.purchasedItems.length }} 项）</div>
+              <ul>
+                <li v-for="(item, idx) in autoDecorPlan.purchasedItems" :key="`${item.kind}-${item.itemId}-${idx}`">
+                  <span class="auto-decor-item__name">
+                    {{ item.name }}
+                    <small>{{ item.kind === 'skin' ? '皮肤' : '家具' }} ×{{ item.count }}</small>
+                  </span>
+                  <span class="auto-decor-item__meta">
+                    +{{ fmt(item.scoreGain) }} 分 · {{ fmt(item.totalPrice) }}
+                  </span>
+                </li>
+              </ul>
+            </div>
+            <div v-else class="auto-decor-empty">
+              <p class="rest-muted-text">本方案未新增购买，完全复用仓库与店内已有家具/皮肤。</p>
+              <p v-if="autoDecorPlan.diagnostics" class="rest-muted-text">
+                诊断信息：有效预算 {{ fmt(autoDecorPlan.diagnostics.effectiveBudget ?? autoDecorPlan.budget ?? 0) }} 金币
+                · 可购家具 {{ autoDecorPlan.diagnostics.purchasableFurnitureCount ?? 0 }} 种
+                · 可购皮肤 {{ autoDecorPlan.diagnostics.purchasableSkinCount ?? 0 }} 套
+                <template v-if="autoDecorPlan.diagnostics.zeroPurchaseReason">
+                  · 原因：{{ autoDecorPlan.diagnostics.zeroPurchaseReason }}
+                </template>
+              </p>
+            </div>
+
+            <ul v-if="autoDecorPlan.notes?.length" class="auto-decor-notes">
+              <li v-for="(note, idx) in autoDecorPlan.notes" :key="idx">{{ note }}</li>
+            </ul>
+
+            <div class="rest-actions auto-decor-result__actions">
+              <BaseButton size="sm" variant="primary" :disabled="busy" @click="importAutoDecorToEditor">导入到编辑器微调（推荐）</BaseButton>
+              <BaseButton size="sm" variant="secondary" :loading="busy" :disabled="busy || !autoDecorPlan.changedCount" @click="applyAutoDecorDirectly">直接保存并购买</BaseButton>
+            </div>
+          </div>
+        </div>
+        </div>
+      </Teleport>
 
       <!-- 编辑餐厅名弹层 -->
       <div v-if="showRename" class="dish-modal" @click.self="showRename = false">
@@ -4316,22 +4851,36 @@ function markImageFailed(key: string) {
 .filter-chip small { color: var(--rest-muted); font-size: 11px; }
 .filter-chip--active, .cuisine-chip--active, .kind-btn--active { border-color: var(--theme-primary); background: var(--rest-orange-soft); color: var(--rest-accent-ink); font-weight: 600; }
 .kind-switch { display: flex; gap: 6px; }
+.decor-mode-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.decor-mode-switch .kind-btn { justify-content: center; padding: 9px 14px; border-radius: 12px; font-size: 14px; font-weight: 600; }
+.decor-mode-switch .kind-btn small { font-size: 11px; opacity: 0.75; }
 .kind-btn img { width: 18px; height: 18px; object-fit: contain; }
 
-.build-grid { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); }
-.build-item { display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid var(--rest-line-strong); border-radius: 14px; background: var(--rest-card-soft); }
+.build-grid { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
+.build-item { display: flex; flex-direction: column; align-items: stretch; gap: 10px; padding: 12px; border: 1px solid var(--rest-line-strong); border-radius: 14px; background: var(--rest-card-soft); }
 .build-item--selected { border-color: var(--theme-primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--theme-primary) 20%, transparent); }
 .build-item--locked { opacity: 0.55; }
-.build-item__icon { position: relative; width: 52px; height: 52px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 12px; background: var(--rest-input); overflow: hidden; }
-.build-item__icon img { width: 48px; height: 48px; object-fit: contain; }
+.build-item__main { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.build-item__icon { position: relative; width: 64px; height: 64px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 12px; background: var(--rest-input); overflow: hidden; }
+.build-item__icon img { width: 58px; height: 58px; object-fit: contain; }
 .build-item__theme {
   position: absolute; left: 2px; right: 2px; bottom: 2px; padding: 0 4px; border-radius: 6px;
   background: rgba(179, 93, 31, 0.88); color: #fff; font-size: 9px; font-weight: 700; line-height: 14px; text-align: center;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.build-item__body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.build-item__body b { font-size: 13px; }
+.build-item__body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.build-item__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.build-item__body b { font-size: 14px; line-height: 1.3; overflow-wrap: anywhere; }
 .build-item__body small { color: var(--rest-muted); font-weight: 400; }
+.build-item__score {
+  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border-radius: 999px;
+  background: color-mix(in srgb, #f5a623 18%, transparent); color: #b45309;
+  font-size: 12px; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.build-item__meta { line-height: 1.35; overflow-wrap: anywhere; }
+.build-item__status { font-size: 13px; font-weight: 600; line-height: 1.35; color: var(--rest-ink); overflow-wrap: anywhere; }
+.build-item__status--locked { color: var(--rest-muted); }
+.build-item__action { width: 100%; justify-content: center; }
 .placement-panel { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; padding: 14px; border-radius: 16px; background: var(--rest-soft); border: 1px dashed var(--rest-line-accent); }
 .placement-panel__head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .placement-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
@@ -4628,6 +5177,135 @@ function markImageFailed(key: string) {
 }
 .dark .restaurant-page .dish-modal { background: rgba(0, 0, 0, 0.55); }
 .dark .restaurant-page .recipe-card__lock { background: rgba(0, 0, 0, 0.48); }
+
+.auto-decor-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  min-height: 0;
+}
+.dark .auto-decor-modal {
+  background: rgba(0, 0, 0, 0.55);
+}
+.auto-decor-modal__panel {
+  max-width: 620px;
+  max-height: 86vh;
+  overflow-y: auto;
+}
+.auto-decor-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 10px 0 12px;
+}
+.auto-decor-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+.auto-decor-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.auto-decor-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--rest-ink, #4f3a27);
+}
+.auto-decor-field label small {
+  font-weight: 400;
+  color: var(--rest-muted, #8a725f);
+}
+.auto-decor-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--rest-muted, #8a725f);
+  cursor: pointer;
+}
+.auto-decor-result {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rest-border, rgba(138, 114, 95, 0.2));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.auto-decor-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+}
+.auto-decor-stat {
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--rest-soft, #f8f2e6);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.auto-decor-stat span,
+.auto-decor-stat small {
+  font-size: 11px;
+  color: var(--rest-muted, #8a725f);
+}
+.auto-decor-stat b {
+  font-size: 13px;
+  color: var(--rest-ink, #3f2d1d);
+}
+.auto-decor-list {
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--rest-soft, #f8f2e6);
+}
+.auto-decor-list__title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.auto-decor-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.auto-decor-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.auto-decor-item__name small {
+  color: var(--rest-muted, #8a725f);
+  margin-left: 4px;
+}
+.auto-decor-item__meta {
+  color: var(--rest-green, #3f8f5b);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.auto-decor-notes {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--rest-muted, #8a725f);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.auto-decor-result__actions {
+  margin-top: 2px;
+}
 </style>
 
 <style>
@@ -4730,6 +5408,74 @@ function markImageFailed(key: string) {
   color: var(--rest-orange);
   background: var(--rest-orange-soft);
   border-color: var(--rest-line);
+}
+.dark .restaurant-page .build-item__score {
+  background: color-mix(in srgb, #fbbf24 18%, transparent);
+  color: #fbbf24;
+}
+/* 夜间模式下建造/换肤页签需要更强的前景与底色对比，选中项用实心主题色。 */
+.dark .restaurant-page .decor-mode-switch .kind-btn {
+  background: color-mix(in srgb, var(--ui-primary) 16%, var(--ui-surface-soft));
+  border-color: color-mix(in srgb, var(--ui-primary) 45%, var(--surface-border-strong));
+  color: var(--text-1);
+  font-weight: 700;
+}
+.dark .restaurant-page .decor-mode-switch .kind-btn small {
+  color: inherit;
+  opacity: 0.85;
+}
+.dark .restaurant-page .decor-mode-switch .kind-btn:hover:not(.kind-btn--active) {
+  background: color-mix(in srgb, var(--ui-primary) 24%, var(--ui-surface-soft));
+  border-color: color-mix(in srgb, var(--ui-primary) 60%, var(--surface-border-strong));
+  color: var(--text-1);
+}
+.dark .restaurant-page .decor-mode-switch .kind-btn--active {
+  background: var(--ui-primary);
+  border-color: var(--ui-primary);
+  color: var(--on-primary);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--ui-primary) 30%, transparent);
+}
+.dark .restaurant-page .decor-mode-switch .kind-btn--active small {
+  color: inherit;
+  opacity: 0.9;
+}
+/* 夜间模式分类筛选与换肤小按钮：未选中提亮，选中项使用实心主题色。 */
+.dark .restaurant-page .decor-filter-bar .filter-chip {
+  background: color-mix(in srgb, var(--ui-primary) 14%, var(--ui-surface-soft));
+  border-color: color-mix(in srgb, var(--ui-primary) 38%, var(--surface-border-strong));
+  color: var(--text-1);
+  font-weight: 600;
+}
+.dark .restaurant-page .decor-filter-bar .filter-chip small {
+  color: inherit;
+  opacity: 0.82;
+}
+.dark .restaurant-page .decor-filter-bar .filter-chip:hover:not(.filter-chip--active) {
+  background: color-mix(in srgb, var(--ui-primary) 22%, var(--ui-surface-soft));
+  border-color: color-mix(in srgb, var(--ui-primary) 55%, var(--surface-border-strong));
+  color: var(--text-1);
+}
+.dark .restaurant-page .decor-filter-bar .filter-chip--active {
+  background: var(--ui-primary);
+  border-color: var(--ui-primary);
+  color: var(--on-primary);
+  font-weight: 700;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ui-primary) 26%, transparent);
+}
+.dark .restaurant-page .decor-filter-bar .filter-chip--active small {
+  color: inherit;
+  opacity: 0.9;
+}
+.dark .restaurant-page .build-item__action {
+  background: color-mix(in srgb, var(--ui-primary) 14%, var(--ui-surface-strong));
+  border-color: color-mix(in srgb, var(--ui-primary) 45%, var(--surface-border-strong));
+  color: var(--text-1);
+  font-weight: 600;
+}
+.dark .restaurant-page .build-item__action:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ui-primary) 24%, var(--ui-surface-strong));
+  border-color: var(--ui-primary);
+  color: var(--text-1);
 }
 .dark .restaurant-page :is(.filter-chip--active, .cuisine-chip--active, .kind-btn--active, .build-item--selected, .bp-tier--ready, .opening-tier--ready) {
   background: var(--ui-primary-soft);
